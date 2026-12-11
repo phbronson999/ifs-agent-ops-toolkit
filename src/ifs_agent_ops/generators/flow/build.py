@@ -905,16 +905,57 @@ class FlowBuilder:
                                 "meaning": "missing-input", "detail": f"every {lst.name} entry needs " +
                                 ", ".join(it.name for it in req), "lines": f"@body({q(flt)})"})}}}))
         elif "questions" in self.action.returns:      # asks only where the action returns its questions
+            per_list: dict[str, list] = {}
             for qn in self.cap.questions:
-                if qn.when.get("missing") and "." not in qn.asks and qn.asks in self.inputs:
-                    expr, itype = self.input_ref(qn.asks, None, None)
-                    out.append((self.unique(f"Ask_{pascal(qn.id)}"), {
-                        "type": "If", "expression": "@" + missing(expr, itype), "else": {"actions": {}},
-                        "actions": {self.unique(f"Ask_{pascal(qn.id)}_Record"): {
-                            "runAfter": {}, "type": "AppendToArrayVariable",
-                            "inputs": {"name": "questions", "value": {"id": qn.id, "asks": qn.asks,
-                                                                      "prompt": qn.prompt}}}}}))
+                if not (qn.when.get("missing") and qn.asks in self.inputs):
+                    continue
+                parent, dot, _ = qn.asks.partition(".")
+                if dot:
+                    if parent in self.inputs and self.inputs[parent].type == "list":
+                        per_list.setdefault(parent, []).append(qn)
+                    continue
+                expr, itype = self.input_ref(qn.asks, None, None)
+                out.append(self.ask(qn, expr, itype, None))
+            for list_name, questions in per_list.items():
+                loop = self.unique(f"Ask_For_Each_{pascal(list_name)}")
+                body = Seq(statuses=ALL)
+                for qn in questions:
+                    expr, itype = self.input_ref(qn.asks, loop, None)
+                    body.add(*self.ask(qn, expr, itype, loop))
+                out.append((loop, {"type": "Foreach",
+                                   "foreach": f"@coalesce(triggerBody()?[{q(list_name)}], json('[]'))",
+                                   "actions": body.actions,
+                                   "runtimeConfiguration": {"concurrency": {"repetitions": 1}},
+                                   "description": f"Questions for values missing on a {list_name} entry"}))
+            self.note_unasked()
         return out
+
+    def ask(self, qn, expr: str, itype: str, loop: Optional[str]) -> tuple[str, dict]:
+        """A question recorded when its input is missing; per entry of a list when ``loop`` is given."""
+        value = {"id": qn.id, "asks": qn.asks, "prompt": qn.prompt}
+        if loop:
+            value["line"] = f"@items({q(loop)})"
+        label = f"Ask_{pascal(qn.id)}"
+        return (self.unique(label), {
+            "type": "If", "expression": "@" + missing(expr, itype), "else": {"actions": {}},
+            "actions": {self.unique(f"{label}_Record"): {
+                "runAfter": {}, "type": "AppendToArrayVariable",
+                "inputs": {"name": "questions", "value": value}}}})
+
+    def note_unasked(self) -> None:
+        """Questions this action cannot ask go into the report, so the agent instructions can cover them."""
+        steps = {s.id for s in self.steps}
+        for qn in self.cap.questions:
+            if qn.when.get("missing") and qn.asks in self.inputs:
+                parent, dot, _ = qn.asks.partition(".")
+                if not dot or (parent in self.inputs and self.inputs[parent].type == "list"):
+                    continue
+            elif qn.when.get("step") in steps and "matches" in qn.when:
+                continue
+            elif qn.when.get("step") or qn.when.get("missing"):
+                continue    # another action's lookup, or an input this action does not take
+            self.notes.append(f"question {qn.id} ({qn.asks}, when {dict(qn.when)}) is not asked by the "
+                              f"{self.action.name} flow; the agent instructions must cover it")
 
     # ── the flow ─────────────────────────────────────────────────────────────
 

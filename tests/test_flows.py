@@ -181,6 +181,29 @@ def test_prepare_asks_questions_and_writes_nothing(flows_pkg):
     assert "proposal" not in acts["Respond"]["inputs"]["body"]      # BASE's prepare returns nothing else
 
 
+def test_prepare_asks_for_values_missing_on_each_line(flows_pkg):
+    def mutate(data):
+        data["actions"][0].update(returns=["questions", "warnings"])
+        data["questions"] += [{"id": "line-qty", "asks": "lines.qty", "when": {"missing": True}, "prompt": "How many?"},
+                              {"id": "line-plan", "asks": "lines.qty", "when": {"schedule": True}}]
+    _variant(flows_pkg, mutate)
+    gen = generate(flows_pkg)
+    assert gen.ok, gen.errors
+    acts = _actions(flows_pkg, "prepare")
+    loop = acts["Ask_For_Each_Lines"]       # prepare has no step over the lines; the questions get their own loop
+    assert loop["type"] == "Foreach" and loop["foreach"] == "@coalesce(triggerBody()?['lines'], json('[]'))"
+    ask = loop["actions"]["Ask_Line_Qty"]
+    assert ask["expression"] == "@equals(items('Ask_For_Each_Lines')?['qty'], null)"
+    assert ask["actions"]["Ask_Line_Qty_Record"]["inputs"]["value"] == {
+        "id": "line-qty", "asks": "lines.qty", "prompt": "How many?", "line": "@items('Ask_For_Each_Lines')"}
+    assert "Ask_Ask_Date" in acts                                        # header questions are still asked
+    assert not any(n.startswith("Ask_") for n in _actions(flows_pkg, "submit"))   # a write never asks
+    # a question the flow cannot express is reported, not dropped silently
+    report = (flow_dir(flows_pkg, "create-order") / "report.md").read_text(encoding="utf-8")
+    assert "question line-plan" in report and "not asked by the prepare flow" in report
+    assert "question line-qty" not in report
+
+
 def _variant(package, mutate):
     data = copy.deepcopy(BASE)
     data["steps"] = [dict(s, bindings=dict(s.get("bindings", {}))) for s in data["steps"]]
